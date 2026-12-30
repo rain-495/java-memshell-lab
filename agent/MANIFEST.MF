@@ -1,0 +1,5 @@
+Manifest-Version: 1.0
+Premain-Class: lab.memshell.MemAgent
+Agent-Class: lab.memshell.MemAgent
+Can-Redefine-Classes: true
+Can-Retransform-Classes: true

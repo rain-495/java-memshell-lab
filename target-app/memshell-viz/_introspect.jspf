@@ -1,0 +1,208 @@
+<%@ page contentType="text/html;charset=UTF-8" language="java" %>
+<%@ page import="java.lang.reflect.*" %>
+<%@ page import="java.util.*" %>
+<%@ page import="org.apache.tomcat.util.descriptor.web.*" %>
+<%@ page import="org.apache.catalina.*" %>
+<%@ page import="org.apache.catalina.core.*" %>
+<%@ page import="javax.servlet.*" %>
+<%!
+    /**
+     * 内窥镜工具 v2：
+     * 1. dump StandardContext 内部结构
+     * 2. 支持"快照对比"—— 记录注入前的状态，注入后 diff 出"多了谁"
+     */
+
+    // 兼容字段可能在父类
+    public Field findField(Class<?> cls, String name) {
+        Class<?> c = cls;
+        while (c != null) {
+            try { return c.getDeclaredField(name); }
+            catch (NoSuchFieldException e) { c = c.getSuperclass(); }
+        }
+        return null;
+    }
+
+    // 返回 StandardContext（万能第一步的反射链）
+    public StandardContext getStandardContext(ServletContext sc) throws Exception {
+        Field f1 = findField(sc.getClass(), "context");
+        f1.setAccessible(true);
+        Object appContext = f1.get(sc);
+        Field f2 = findField(appContext.getClass(), "context");
+        f2.setAccessible(true);
+        return (StandardContext) f2.get(appContext);
+    }
+
+    // ====== 快照机制：用 ServletContext 属性存"注入前的字段内容" ======
+    // 原理：把每个字段的"身份标识集合"存下来，下次对比就知道多了谁
+
+    public String identity(Object o) {
+        // 生成对象的唯一身份标识（用于 diff）
+        if (o == null) return "null";
+        try {
+            if (o instanceof FilterDef) {
+                FilterDef d = (FilterDef) o;
+                return "FilterDef:" + d.getFilterName();
+            }
+            if (o instanceof FilterMap) {
+                FilterMap m = (FilterMap) o;
+                return "FilterMap:" + m.getFilterName();
+            }
+            if (o instanceof ApplicationFilterConfig) {
+                ApplicationFilterConfig c = (ApplicationFilterConfig) o;
+                return "FilterConfig:" + c.getFilterName();
+            }
+            if (o instanceof Wrapper) {
+                return "Wrapper:" + ((Wrapper) o).getName();
+            }
+            if (o instanceof Valve) {
+                return "Valve:" + o.getClass().getName();
+            }
+        } catch (Throwable t) {}
+        return o.getClass().getName() + "@" + Integer.toHexString(System.identityHashCode(o));
+    }
+
+    // 收集某个容器字段里所有对象的身份集合
+    public Set<String> collectIdentities(Object container) {
+        Set<String> ids = new LinkedHashSet<String>();
+        try {
+            Object val = container;
+            if (val == null) return ids;
+            if (val instanceof Map) {
+                for (Object v : ((Map<?,?>) val).values()) ids.add(identity(v));
+            } else if (val instanceof Iterable) {
+                for (Object o : (Iterable<?>) val) ids.add(identity(o));
+            } else if (val instanceof Object[]) {
+                for (Object o : (Object[]) val) ids.add(identity(o));
+            }
+        } catch (Throwable t) {}
+        return ids;
+    }
+
+    // 记录快照到 ServletContext（供下次 diff）
+    public void snapshot(ServletContext app, StandardContext sc) throws Exception {
+        Map<String, Set<String>> snap = new HashMap<String, Set<String>>();
+        snap.put("filterDefs",    collectIdentities(getRaw(sc, "filterDefs")));
+        snap.put("filterConfigs", collectIdentities(getRaw(sc, "filterConfigs")));
+        snap.put("filterMaps",    collectIdentities(getRaw(sc, "filterMaps")));
+        snap.put("children",      collectIdentities(getRaw(sc, "children")));
+        snap.put("listeners",     collectIdentities(getRaw(sc, "applicationEventListenersList")));
+        app.setAttribute("__snapshot__", snap);
+    }
+
+    // 读原始字段值（不做格式化）
+    public Object getRaw(StandardContext sc, String fieldName) throws Exception {
+        if ("filterMaps".equals(fieldName)) {
+            // filterMaps 用公开方法
+            return Arrays.asList(sc.findFilterMaps());
+        }
+        Field f = findField(sc.getClass(), fieldName);
+        if (f == null) return null;
+        f.setAccessible(true);
+        return f.get(sc);
+    }
+
+    // 取快照
+    public Map<String, Set<String>> getSnapshot(ServletContext app) {
+        Object o = app.getAttribute("__snapshot__");
+        if (o instanceof Map) return (Map<String, Set<String>>) o;
+        return null;
+    }
+
+    public String shortName(Object o) {
+        if (o == null) return "null";
+        try {
+            if (o instanceof Wrapper) {
+                Wrapper w = (Wrapper) o;
+                String cls = "?";
+                try { cls = w.getServletClass(); } catch (Exception ig) {}
+                return "Wrapper[name=" + w.getName() + " → servletClass=" + cls + "]";
+            }
+            if (o instanceof FilterDef) {
+                FilterDef d = (FilterDef) o;
+                return "FilterDef[name=" + d.getFilterName() + ", class=" + d.getFilterClass() + "]";
+            }
+            if (o instanceof FilterMap) {
+                FilterMap m = (FilterMap) o;
+                return "FilterMap[name=" + m.getFilterName() + ", urls=" + Arrays.toString(m.getURLPatterns()) + "]";
+            }
+            if (o instanceof ApplicationFilterConfig) {
+                ApplicationFilterConfig c = (ApplicationFilterConfig) o;
+                String defInfo = "?";
+                try {
+                    Field fdField = findField(ApplicationFilterConfig.class, "filterDef");
+                    fdField.setAccessible(true);
+                    FilterDef d = (FilterDef) fdField.get(c);
+                    defInfo = (d == null) ? "null" : ("FilterDef[name=" + d.getFilterName() + ", class=" + d.getFilterClass() + "]");
+                } catch (Throwable ig) {}
+                return "FilterConfig[name=" + c.getFilterName() + "] → " + defInfo;
+            }
+            if (o instanceof Valve) {
+                return "Valve[" + o.getClass().getSimpleName() + "]";
+            }
+            if (o instanceof EventListener) {
+                return "Listener[" + o.getClass().getSimpleName() + "]";
+            }
+        } catch (Throwable t) {}
+        return o.getClass().getName();
+    }
+
+    // 判断某个对象是否"新增"（不在快照里）
+    public boolean isNew(Object o, Map<String, Set<String>> snap, String fieldName) {
+        if (snap == null) return false;
+        Set<String> before = snap.get(fieldName);
+        if (before == null) return true;
+        return !before.contains(identity(o));
+    }
+
+    // ====== dump 字段，带 diff 高亮（新增项标 ⭐） ======
+    public String dumpField(Object obj, String fieldName, Map<String, Set<String>> snap) {
+        try {
+            Object val;
+            boolean special = false;
+            if ("filterMaps".equals(fieldName) && obj instanceof StandardContext) {
+                val = Arrays.asList(((StandardContext) obj).findFilterMaps());
+                special = true;
+            } else {
+                Field f = findField(obj.getClass(), fieldName);
+                if (f == null) return "  (字段 " + fieldName + " 不存在)";
+                f.setAccessible(true);
+                val = f.get(obj);
+            }
+            if (val == null) return "  null（空）";
+
+            StringBuilder sb = new StringBuilder();
+            if (val instanceof Map) {
+                Map<?,?> m = (Map<?,?>) val;
+                sb.append("[Map] 共 ").append(m.size()).append(" 项：\n");
+                for (Object k : m.keySet()) {
+                    Object v = m.get(k);
+                    String mark = isNew(v, snap, fieldName) ? "⭐新增 " : "";
+                    sb.append("   ").append(mark).append(k).append("  →  ").append(shortName(v)).append("\n");
+                }
+                return sb.toString();
+            }
+            if (val instanceof Collection) {
+                Collection<?> c = (Collection<?>) val;
+                sb.append("[List] 共 ").append(c.size()).append(" 项：\n");
+                int i = 0;
+                for (Object o : c) {
+                    String mark = isNew(o, snap, fieldName) ? "⭐新增 " : "";
+                    sb.append("   [").append(i++).append("] ").append(mark).append(shortName(o)).append("\n");
+                }
+                return sb.toString();
+            }
+            if (val instanceof Object[]) {
+                Object[] arr = (Object[]) val;
+                sb.append("[Array] 长度 ").append(arr.length).append("：\n");
+                for (int i = 0; i < arr.length; i++) {
+                    String mark = isNew(arr[i], snap, fieldName) ? "⭐新增 " : "";
+                    sb.append("   [").append(i).append("] ").append(mark).append(shortName(arr[i])).append("\n");
+                }
+                return sb.toString();
+            }
+            return "  " + shortName(val);
+        } catch (Exception e) {
+            return "  (读取失败: " + e.getMessage() + ")";
+        }
+    }
+%>

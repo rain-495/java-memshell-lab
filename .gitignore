@@ -1,0 +1,28 @@
+# 构建产物
+target/
+*.class
+*.jar
+*.war
+!agent/*.jar
+
+# 内存转储 / 检测输出
+heapdump/
+*.hprof
+
+# Python
+__pycache__/
+*.pyc
+_check_*.js
+
+# IDE
+.idea/
+.vscode/
+*.iml
+
+# 系统文件
+.DS_Store
+Thumbs.db
+
+# 日志
+*.log
+logs/

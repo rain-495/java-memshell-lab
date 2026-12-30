@@ -1,0 +1,30 @@
+version: "3.8"
+
+services:
+  tomcat-lab:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: java-memshell-lab
+    ports:
+      - "8888:8080"
+    environment:
+      - CATALINA_OPTS=-Xms256m -Xmx512m
+    volumes:
+      # 靶场 war 部署到 webapps（漏洞入口）
+      - ./target-app:/usr/local/tomcat/webapps/memshell
+      # 内存马 payload jsp 直接挂载，方便编辑与复现
+      - ./payloads:/usr/local/tomcat/webapps/memshell/payloads
+      # agent 内存马与检测工具挂载
+      - ./tools:/opt/tools
+      - ./agent:/opt/agent
+    restart: unless-stopped
+
+  spring-lab:
+    build:
+      context: .
+      dockerfile: spring-app/Dockerfile
+    container_name: java-memshell-lab-spring
+    ports:
+      - "8889:8080"
+    restart: unless-stopped
